@@ -58,6 +58,7 @@ async function implemented(store, item, file = 'implementation.txt', contents = 
   return snapshot(store, item.id, item.claimId, { expectedRevision: item.revision, engineeringEpoch: item.engineeringEpoch, summary: 'Audit implementation', verification: 'isolated test' });
 }
 async function review(store, item, artifact, decision = 'pass') {
+  await store.admitReview(item.id, item.claimId, { artifactRef: artifact.artifactRef, commit: artifact.commit });
   return recordReview(store, item.id, item.claimId, {
     artifactRef: artifact.artifactRef, commit: artifact.commit, decision,
     summary: decision === 'pass' ? 'Reviewed pinned commit' : 'Missing a necessary case',

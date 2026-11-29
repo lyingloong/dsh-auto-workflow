@@ -29,3 +29,4 @@
 ## 示例专项审计
 
 - 示例另外覆盖：ignored 文件合并/清理保护、超过十秒的普通锁竞争、连续合法返修、旧审批或 snapshot 跨轮重放，以及显式 snapshot 对账。
+- review admission 专项覆盖：重复 admission 幂等、旧 artifact 返回 `superseded`、未 admission 的 `record-review` 被拒绝、缺少 review 的 stranded `human-pending` 恢复为 `reviewing`。

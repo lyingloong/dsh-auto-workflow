@@ -125,7 +125,7 @@ function finishSnapshot(item) {
   const { artifactRef, artifact } = item.pendingSnapshot;
   const { artifactRevision, commit, requirementRevision, engineeringEpoch } = artifact;
   item.implementation = { artifactRef, artifactRevision, commit, requirementRevision, engineeringEpoch, rework: artifact.rework ?? [] };
-  item.pendingSnapshot = null; item.status = 'reviewing'; item.approval = null;
+  item.pendingSnapshot = null; item.status = 'reviewing'; item.approval = null; item.reviewAdmission = null;
   return { item, artifactRef, artifactRevision, commit };
 }
 /** Explicit operator reconciliation, not an automatic retry or artifact overwrite. */
@@ -149,6 +149,8 @@ export async function reconcileSnapshot(store, id, claimId, { decision, note, ex
 export async function recordReview(store, id, claimId, { artifactRef, commit, decision, summary, verification, reviewer }) {
   return store.mutate(id, claimId, async item => {
     if (item.status !== 'reviewing' || !['pass', 'revise'].includes(decision) || item.implementation?.artifactRef !== artifactRef || item.implementation.commit !== commit) throw new Error('Review does not match current immutable implementation');
+    const admission = item.reviewAdmission;
+    if (!admission || admission.artifactRef !== artifactRef || admission.commit !== commit) throw new Error('Review was not admitted for the current immutable implementation');
     const artifact = await readJSON(await store.checkedFile(artifactRef));
     if (artifact.requirementId !== id || artifact.requirementRevision !== item.revision || artifact.commit !== commit) throw new Error('Stale artifact revision');
     const cwd = await checkedWorktree(store, item); await clean(cwd);

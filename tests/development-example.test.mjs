@@ -55,6 +55,7 @@ async function implement(store, item, { file = `${item.id}.txt`, contents = 'imp
   return snapshot(store, item.id, item.claimId, { expectedRevision: current.revision, engineeringEpoch: current.engineeringEpoch, summary: `Implemented ${item.id}`, verification: 'git status --porcelain: clean; isolated fixture assertion', rework });
 }
 async function pass(store, item, artifact) {
+  await store.admitReview(item.id, item.claimId, { artifactRef: artifact.artifactRef, commit: artifact.commit });
   return recordReview(store, item.id, item.claimId, { artifactRef: artifact.artifactRef, commit: artifact.commit, decision: 'pass', summary: 'Pinned commit reviewed', verification: 'Read pinned diff and fixture assertions', reviewer: 'test-reviewer' });
 }
 async function approve(store, item, artifact) {
@@ -143,6 +144,7 @@ test('development graph is generic: continuous detached producer, root 6, one th
   assert.ok(graph.edges.some(edge => edge.from === 'queue-check' && edge.to === 'seed-batch' && edge.on === 'mine'));
   assert.ok(graph.edges.some(edge => edge.from === 'snapshot' && edge.to === 'publish-pr' && edge.on === 'complete'));
   assert.ok(graph.edges.some(edge => edge.from === 'record-review' && edge.to === 'brief' && edge.on === 'pass'));
+  assert.ok(graph.edges.some(edge => edge.from === 'review-input' && edge.to === 'brief' && edge.on === 'reviewed'));
   assert.ok(graph.edges.some(edge => edge.from === 'brief' && edge.to === 'integration-route' && edge.on === 'complete'));
   assert.ok(graph.edges.some(edge => edge.from === 'integration-route' && edge.to === 'merge-human' && edge.on === 'local'));
   assert.ok(graph.edges.some(edge => edge.from === 'integration-route' && edge.to === 'ready-pr' && edge.on === 'pr'));
@@ -1586,4 +1588,79 @@ test('requirement intent evidence includes comments older than the current revis
   assert.equal(checked.outcome, 'interpret');
   assert.ok(checked.output.evidence.length >= 19, `evidence length ${checked.output.evidence.length}`);
   assert.ok(checked.output.evidence.some(entry => entry.body.includes('older issue discussion 0')));
+});
+
+
+test('review admission is exactly-once and routes a completed review without re-running the reviewer', async t => {
+  const { store } = await fixture(t);
+  const item = await prepared(store);
+  const artifact = await implement(store, item);
+  const first = await cli('review-input', { dataRef: store.ref(item.id), claimId: item.claimId, artifactRef: artifact.artifactRef, commit: artifact.commit });
+  assert.equal(first.outcome, 'complete');
+  const current = await store.get(item.id);
+  assert.equal(current.reviewAdmission.artifactRef, artifact.artifactRef);
+  assert.equal(current.reviewAdmission.commit, artifact.commit);
+  const duplicate = await cli('review-input', { dataRef: store.ref(item.id), claimId: item.claimId, artifactRef: artifact.artifactRef, commit: artifact.commit });
+  assert.equal(duplicate.outcome, 'superseded');
+  assert.equal(duplicate.output.reason, 'already-admitted');
+  const review = await pass(store, item, artifact);
+  const completed = await store.get(item.id);
+  assert.equal(completed.status, 'human-pending');
+  const reviewed = await cli('review-input', { dataRef: store.ref(item.id), claimId: item.claimId, artifactRef: artifact.artifactRef, commit: artifact.commit });
+  assert.equal(reviewed.outcome, 'reviewed');
+  assert.equal(reviewed.output.reviewRef, review.reviewRef);
+  assert.equal((await store.get(item.id)).status, 'human-pending');
+  assert.equal((await cli('brief', { dataRef: store.ref(item.id), claimId: item.claimId })).outcome, 'complete');
+  assert.ok((await store.get(item.id)).brief);
+});
+
+test('review admission recovers a stranded human-pending implementation without a review', async t => {
+  const { store } = await fixture(t);
+  const item = await prepared(store);
+  const artifact = await implement(store, item);
+  await store.mutate(item.id, item.claimId, current => { current.status = 'human-pending'; });
+  const admitted = await cli('review-input', { dataRef: store.ref(item.id), claimId: item.claimId, artifactRef: artifact.artifactRef, commit: artifact.commit });
+  assert.equal(admitted.outcome, 'complete');
+  const recovered = await store.get(item.id);
+  assert.equal(recovered.status, 'reviewing');
+  assert.equal(recovered.reviewAdmission.recovered, true);
+  assert.equal(recovered.reviewRecovery.length, 1);
+  assert.equal(recovered.reviewRecovery[0].from, 'human-pending');
+  await pass(store, item, artifact);
+  assert.equal((await store.get(item.id)).status, 'human-pending');
+});
+
+test('a stale review admission is superseded and cannot flip the new implementation to human-pending', async t => {
+  const { store } = await fixture(t);
+  const item = await prepared(store);
+  const first = await implement(store, item);
+  await store.admitReview(item.id, item.claimId, { artifactRef: first.artifactRef, commit: first.commit });
+  await pass(store, item, first);
+  await store.mergeDecision(item.id, item.claimId, { artifactRef: first.artifactRef, decision: 'revise', note: 'rework' });
+  const engineering = await store.beginEngineering(item.id, item.claimId, { expectedRevision: item.revision, expectedEpoch: item.engineeringEpoch });
+  const second = await implement(store, { ...engineering, cwd: engineering.worktreePath }, { contents: 'second implementation\n' });
+  assert.notEqual(second.artifactRef, first.artifactRef);
+  assert.equal((await store.get(item.id)).reviewAdmission, null);
+  const stale = await cli('review-input', { dataRef: store.ref(item.id), claimId: item.claimId, artifactRef: first.artifactRef, commit: first.commit });
+  assert.equal(stale.outcome, 'superseded');
+  assert.equal(stale.output.reason, 'current implementation differs');
+  await assert.rejects(recordReview(store, item.id, item.claimId, { artifactRef: first.artifactRef, commit: first.commit, decision: 'pass', summary: 'stale', verification: 'n/a', reviewer: 'audit' }), /immutable/);
+  assert.equal((await store.get(item.id)).status, 'reviewing');
+  assert.equal((await cli('review-input', { dataRef: store.ref(item.id), claimId: item.claimId, artifactRef: second.artifactRef, commit: second.commit })).outcome, 'complete');
+  await pass(store, item, second);
+  assert.equal((await store.get(item.id)).status, 'human-pending');
+});
+
+test('record-review requires the current implementation to have been admitted', async t => {
+  const { store } = await fixture(t);
+  const item = await prepared(store);
+  const artifact = await implement(store, item);
+  await assert.rejects(recordReview(store, item.id, item.claimId, {
+    artifactRef: artifact.artifactRef, commit: artifact.commit, decision: 'pass', summary: 'no admission', verification: 'n/a', reviewer: 'audit',
+  }), /not admitted/);
+  await store.admitReview(item.id, item.claimId, { artifactRef: artifact.artifactRef, commit: artifact.commit });
+  const review = await recordReview(store, item.id, item.claimId, {
+    artifactRef: artifact.artifactRef, commit: artifact.commit, decision: 'pass', summary: 'admitted', verification: 'n/a', reviewer: 'audit',
+  });
+  assert.equal(review.outcome, 'pass');
 });

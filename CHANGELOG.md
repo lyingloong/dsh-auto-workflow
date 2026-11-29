@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- review admission 改为显式、幂等状态：snapshot 原子切到 `reviewing` 并清空旧 admission；`review-input` 对当前 artifact/commit 只 admission 一次，已完成的 review 返回 `reviewed` 直接走 brief，旧 artifact 返回 `superseded` 结束该 token；`record-review` 只接受已 admission 的当前实现，阻止旧 review 在 snapshot 与 review-input 之间把状态翻成 `human-pending`。缺少 review 的 stranded `human-pending` 会写 `reviewRecovery` 审计并恢复 reviewer 路径。（#39）
+
 - 文档结构：开发示例的业务流程、验收记录收拢到 `docs/examples/development/`；README 改为可扩展的“Examples”索引，不再声称“唯一主示例”，通用文档只保留插件层内容并通过链接指向示例。
 
 - intent agent 的 evidence 改为读取完整讨论：issue 的全部评论和 PR 的全部评论 + 正式 review（含旧 head/revision），GitHub API 分页（最多 10 页），最新正文优先（单条 4000 字符、总预算 100k 字符），较旧正文可截断/省略但 id/作者/时间等元数据保留；命令识别仍只看当前窗口。

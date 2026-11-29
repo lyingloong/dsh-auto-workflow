@@ -210,10 +210,13 @@ async function executeStage(name, input) {
     return result('complete', store.envelope(item, { brief: item.brief ?? null, pr: item.pr ?? null }));
   }
   if (name === 'review-input') {
-    const item = await store.mutate(id, claimId, item => {
-      if (item.status !== 'reviewing' || item.implementation?.artifactRef !== input.artifactRef || item.implementation.commit !== input.commit) throw new Error('Review input must match current immutable implementation');
-    });
-    return result('complete', store.envelope(item, { ...item.implementation }));
+    const admitted = await store.admitReview(id, claimId, { artifactRef: input.artifactRef, commit: input.commit });
+    return result(admitted.outcome === 'admitted' ? 'complete' : admitted.outcome, store.envelope(admitted.item, {
+      ...(admitted.item.implementation ?? {}),
+      reviewRef: admitted.reviewRef ?? null,
+      reason: admitted.reason ?? null,
+      admission: admitted.item.reviewAdmission ?? null,
+    }));
   }
   if (name === 'record-review') {
     const review = await worktrees.recordReview(store, id, claimId, input);

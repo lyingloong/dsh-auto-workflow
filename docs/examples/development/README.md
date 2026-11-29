@@ -305,8 +305,10 @@ mine-gate → queue-check
 3. engineer 只在该 worktree/分支实现、运行项目实际验证并提交；不得 merge、push、删除 worktree 或编辑业务 JSON。
 4. `snapshot` 使用冻结的 `begin-engineering` 输出校验 revision/epoch，预留 `snapshot-pending` 意图，把整个分支相对 `baseRevision` 压成一个 commit，再冻结 commit/tree/验证说明为不可变 artifact。不能在旧模型回复到达时临时读取新 revision 来绕过校验。
 5. `publish-pr` 推送该需求分支，并创建/更新**自己的 draft PR**；PR head 始终是刚冻结的单 commit。外部 Codex/人可以提前在 PR 看 diff 和评论，但 draft 不能 merge。
-6. 一位 reviewer 检查精确 artifact/commit 并验证，不改 worktree。`record-review` 复验干净 HEAD 并写入不可变 review。`revise` 先落盘，再回同 ID/分支/worktree/PR 的下一工程轮；有效返修不触发模型回退或通用业务返修上限。
+6. 一位 reviewer 检查精确 artifact/commit 并验证，不改 worktree。`record-review` 复验干净 HEAD、review admission 并写入不可变 review。`revise` 先落盘，再回同 ID/分支/worktree/PR 的下一工程轮；有效返修不触发模型回退或通用业务返修上限。
 7. `pass` 后 `brief` 生成 decision-first 的 Human/PR 摘要（Change / Verification / Review verdict / Merge decision，完整证据折叠），并用同一内容更新 PR body。PR 模式随后直接进入 `ready-pr`，由 GitHub 反馈与 `mergePolicy` 决定；本地 fallback 才经 `merge-human`。
+
+snapshot 完成后状态原子变为 `reviewing`，`review-input` 是该 artifact/commit 的唯一 admission：同一实现已完成 review 时返回 `reviewed` 直接走 `brief`，不会重跑 reviewer；旧 artifact 返回 `superseded` 并结束该 token，不会失败或覆盖当前实现。`record-review` 只接受已 admission 的当前实现，因此旧 review 无法在 snapshot 与 review-input 之间把状态翻成 `human-pending`。若历史状态是 `human-pending` 但当前实现缺少 review，`review-input` 会写入 `reviewRecovery` 审计并恢复 `reviewing`，让 reviewer 仍能运行。
 
 PR 模式下不再需要看板 merge token。`pr-watch` 每 30 秒读取同一 PR 的授权评论/review、unresolved thread、CI 和合并意图；`pr-merge` 重新校验后用 merge commit 合并，阻塞反馈回到同 ID/分支/worktree/PR 返修。
 
@@ -447,7 +449,7 @@ item envelope 至少携带业务 `dataRef` / `claimId`，按阶段携带冻结�
 | `snapshot` | 冻结 `expectedRevision`、`engineeringEpoch`；非空字符串 `summary`、`verification`；可选逐条 `rework` 映射（resolved/partial/unresolved）；把分支压成单 commit，写不可变 artifact/commit。 |
 | `reconcile-snapshot` | `decision:finalize`、冻结 revision/epoch、operator note；仅完成已检查意图。 |
 | `publish-pr` | 推送需求分支并创建/更新自己的 draft PR；local fallback 返回 `skipped`。 |
-| `review-input` | 当前 `artifactRef` / `commit`；生成冻结 review 输入，也是对账后的续接入口。 |
+| `review-input` | 当前 `artifactRef` / `commit`；生成冻结 review 输入。同一实现只 admission 一次；已完成 review 返回 `reviewed` 续接 brief，旧 artifact 返回 `superseded`，缺失 review 的 stranded `human-pending` 会审计恢复为 `reviewing`。 |
 | `record-review` | 精确 artifact/commit、`decision:pass\|revise`，非空字符串 summary/verification/reviewer。 |
 | `brief` | pass 后生成 decision-first brief（Change/Verification/Review/Merge decision，证据折叠），并更新 PR body。 |
 | `merge-decision` | 仅 local fallback：当前 artifact、decision，返修/拒绝需反馈；精确产物批准。 |

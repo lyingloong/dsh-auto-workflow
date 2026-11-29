@@ -644,7 +644,41 @@ export class DevelopmentStore {
     return this.mutate(id, claimId, item => {
       if (item.status !== 'engineering-ready' || expectedRevision !== item.revision || expectedEpoch !== item.engineeringEpoch) throw new Error('Stale/unrequested engineering admission');
       if (!Number.isSafeInteger(item.engineeringEpoch) || item.engineeringEpoch < 0 || item.engineeringEpoch === Number.MAX_SAFE_INTEGER) throw new Error('Invalid engineering epoch');
-      item.engineeringEpoch++; item.status = 'engineering';
+      item.engineeringEpoch++; item.status = 'engineering'; item.reviewAdmission = null;
+    });
+  }
+  /**
+   * Exactly-once admission of one immutable implementation into review. A
+   * completed review is a no-op (routed straight to the post-review path); a
+   * stranded human-pending implementation without its review is recovered to
+   * reviewing with an audit entry so a reviewer still runs.
+   */
+  async admitReview(id, claimId, { artifactRef, commit } = {}) {
+    return this.mutate(id, claimId, item => {
+      const current = item.implementation;
+      if (!current || current.artifactRef !== artifactRef || current.commit !== commit) {
+        return { item, outcome: 'superseded', reason: 'current implementation differs', current: current ? { artifactRef: current.artifactRef, commit: current.commit } : null };
+      }
+      const review = [...(item.reviews ?? [])].reverse().find(entry => entry.artifactRef === artifactRef && entry.commit === commit);
+      if (review) {
+        item.reviewAdmission = { artifactRef, commit, admittedAt: new Date().toISOString(), reviewRef: review.reviewRef ?? null, tokenId: process.env.DSH_WORKFLOW_TOKEN_ID ?? null };
+        if (review.decision !== 'pass') return { item, outcome: 'superseded', reason: 'review-requested-rework', reviewRef: review.reviewRef ?? null };
+        if (item.status === 'reviewing') item.status = 'human-pending';
+        if (item.status === 'human-pending') return { item, outcome: 'reviewed', reviewRef: review.reviewRef ?? null };
+        return { item, outcome: 'superseded', reason: `already-${item.status}`, reviewRef: review.reviewRef ?? null };
+      }
+      const admission = item.reviewAdmission;
+      if (admission?.artifactRef === artifactRef && admission.commit === commit) {
+        return { item, outcome: 'superseded', reason: 'already-admitted' };
+      }
+      const recovered = ['human-pending', 'approved'].includes(item.status);
+      if (item.status !== 'reviewing' && !recovered) throw new Error(`Review admission is not possible in status ${item.status}; reconcile the implementation before review`);
+      if (recovered) {
+        item.reviewRecovery = [...(item.reviewRecovery ?? []), { from: item.status, artifactRef, commit, at: new Date().toISOString(), reason: 'missing review for current implementation' }].slice(-20);
+        item.status = 'reviewing'; item.approval = null; item.brief = null;
+      }
+      item.reviewAdmission = { artifactRef, commit, admittedAt: new Date().toISOString(), recovered, tokenId: process.env.DSH_WORKFLOW_TOKEN_ID ?? null };
+      return { item, outcome: 'admitted' };
     });
   }
   async mutate(id, claimId, action) {
