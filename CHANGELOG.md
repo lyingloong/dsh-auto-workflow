@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- `workflow:needs-action` 改为跟随讨论回合（“球在维护者那边”）而不是工作流状态：授权人类评论（`@workflow`、`@codex review`、提问、备注、变更请求）立即移除；只有工作流在等人且存在比最近人类评论更新的活动（工作流回复、Codex 评论、新 head/revision）时才加回。新增 `needs-action.mjs` 纯判定（author/时间，无模型），工作流评论带不可见 `<!-- dsh-workflow -->` 标记；engineering/review/CI 等待/退避期间保持关闭，未授权评论与机器人活动不改变标签，崩溃残留下次轮询按 GitHub 状态纠正。（#42）
+
 - 新增跨 PR/issue 的 `workflow:needs-action` 标签：仅在工作流必须等人回答时存在（PR 待合并/返修决定、返修新 head 待检查、需求待审、澄清提问、重试耗尽），决定记录或合并/关闭后移除；以 GitHub 当前标签为准，幂等且能纠正崩溃残留。`pr-init` 创建该标签，README 给出 `gh search issues --label workflow:needs-action` 查询。（#40）
 - 返修通知只列已声明的逐条结果：未声明不再打印“未声明”占位符，全部未声明时省略整段；同一评论 id 的多条请求合并为一行并列为子条目，不再重复。（#41）
 

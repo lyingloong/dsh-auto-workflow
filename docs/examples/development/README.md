@@ -44,6 +44,7 @@ flowchart TD
 | [worktrees.mjs](<worktrees.mjs>) | 每需求分支/attached worktree、单 commit 快照、review、decision-first brief 与受限清理。 |
 | [pr.mjs](<pr.mjs>) | push 需求分支、创建/更新 draft PR、读取 GitHub 反馈、按 `mergePolicy` 合并或返修、验证 merge commit。 |
 | [pr-feedback.mjs](<pr-feedback.mjs>) | 纯函数：授权评论/review、head/window 绑定、最新判决、merge 策略。 |
+| [needs-action.mjs](<needs-action.mjs>) | 纯函数：评论作者/时间判定与 `workflow:needs-action` 回合决策；工作流评论标记。 |
 | [requirement-review.mjs](<requirement-review.mjs>) | 需求审批 issue：决策优先模板、脱敏发布、读取维护者评论决定、回写需求状态。 |
 | [github.mjs](<github.mjs>) | 示例共用的 `gh` 调用与仓库坐标解析。 |
 | [pr-protocol.md](<pr-protocol.md>) | 角色、状态块、判决标记、合并策略、需求审批 issue 与 PR 初始化约定。 |
@@ -78,7 +79,7 @@ gh auth status
 ```powershell
 $ExampleSource = 'C:/work/auto-workflow-release/docs/examples/development'
 New-Item -ItemType Directory -Force docs/examples/development | Out-Null
-Copy-Item "$ExampleSource/driver.mjs", "$ExampleSource/store.mjs", "$ExampleSource/worktrees.mjs", "$ExampleSource/pr.mjs", "$ExampleSource/pr-feedback.mjs", "$ExampleSource/github.mjs", "$ExampleSource/requirement-review.mjs", "$ExampleSource/pr-protocol.md", "$ExampleSource/workflow.json" -Destination docs/examples/development
+Copy-Item "$ExampleSource/driver.mjs", "$ExampleSource/store.mjs", "$ExampleSource/worktrees.mjs", "$ExampleSource/pr.mjs", "$ExampleSource/pr-feedback.mjs", "$ExampleSource/needs-action.mjs", "$ExampleSource/github.mjs", "$ExampleSource/requirement-review.mjs", "$ExampleSource/pr-protocol.md", "$ExampleSource/workflow.json" -Destination docs/examples/development
 # 检查脚本和提示词，补充项目验证要求后，仅本地提交这些文件
 git add -- docs/examples/development
 git commit -m "Add local development workflow"
@@ -238,22 +239,6 @@ node docs/examples/development/driver.mjs rearm-seed
 
 - 每个需求复用一个 issue：返修后 revision+1，工作流更新 issue 正文、去掉已决标签并重新打开；旧 revision 的评论不会批准新内容。
 - 标签：`workflow:requirement-review` 待审，决定后换成 `workflow:requirement-approved` 或 `workflow:requirement-rejected`。`pr-init` 的 `apply:true` 会创建这三个标签；标签缺失时流程会明确失败。
-
-### 需要人工处理标签
-
-PR 和需求 issue 共用 `workflow:needs-action`：只有工作流**无法自行继续**、必须等人回答时才存在。新增/移除都是幂等的，并且以 GitHub 上的当前标签为准，崩溃或中断留下的旧标签会在下一次轮询被纠正。
-
-- 添加：PR 已 ready 等待授权的 merge/revise/stop 决定；返修发布新 head 后请求检查；需求 issue 等待 approve/revise/stop；意图判定失败或提问澄清；GitHub 重试耗尽进入 attention。
-- 移除：决定已记录（merge/revise/stop）且工作流继续；PR 已合并/关闭；需求已批准/拒绝；状态重新变成全自动。草稿 PR、`pass`/`revise` 自动推进、自动重试退避期间不会保留该标签。
-
-维护者只需一个查询就能列出所有卡在人手上的条目（issue 与 PR 都包含）：
-
-```bash
-gh search issues --repo <owner>/<name> --label workflow:needs-action --state open
-```
-
-GitHub 网页/搜索语法等价于 `is:open label:workflow:needs-action`。`pr-init` 的 `apply:true` 会创建该标签；缺失时添加会明确报错。
-- 决定写在评论里：`@workflow approve` 或 `@workflow reject <理由>`。只有仓库协作者（OWNER / MEMBER / COLLABORATOR）的评论生效；拒绝必须带理由，否则工作流回一条评论要求补充并继续等待。
 - **自然语言命令**：协作者也可以写一条 `@workflow <自然语言>`（例如 `@workflow 按 Codex 的两条 P2 修一下`、`@workflow 可以了`、`@workflow 先别动`）。`check-requirement-issue` 只把**协作者**的 `@workflow` 评论交给低思考 `requirement-intent` agent；它读取这条命令、当前 revision、最近评论（Codex 评论只是**证据**，不能当指令）并输出 approve / revise / stop / clarify。模糊、矛盾或不安全的命令只回一条澄清评论，不改状态；意图 agent 不可用时也回澄清并继续等待。`revise` 会生成引用评论 id 的 `revisionBrief`，`analyst-revise` 按条处理；新 revision 发布后只通知一次"请检查"。精确命令始终可用，且与自然语言命令一样按 revision 绑定、按评论 id 去重。
 - **旧指令回执**：早于当前 revision 窗口的授权自然语言命令不会被静默忽略；`check-requirement-issue` 会回一条说明目标/当前 revision、未自动应用的回执（每个评论 id 只回一次），并在回执里给出 `@workflow 确认按当前 revision 处理` 的显式复用方式；不会自动应用旧命令。
 - **命令生命周期**：应用的命令先记 `accepted`，修订执行中为 `running`；新 revision 发布后标记 `completed` 并通知 `revision A → B`、请检查。只有从未接受、或 head/revision 被无关推送改变的命令才是 `stale`；修订运行期间到达的命令回执为 `queued`，不自动应用、也不静默覆盖正在运行的操作。命令按 operation/comment id 去重。
@@ -261,6 +246,25 @@ GitHub 网页/搜索语法等价于 `is:open label:workflow:needs-action`。`pr-
 - 发布时间点后立即首查，之后由 `requirement-gate` 每 **30 分钟**复查一次；`check-requirement-issue` 把最新一条有效评论按 `revision` 绑定写入 `requirementApproval`（actor 记为 `github:<login>`）。
 - **公开内容先脱敏**：发布前确定性替换绝对路径、用户主目录、邮箱、长令牌和私有地址；issue 顶部注明"公开版已脱敏，执行以本地记录为准"。本地需求原文不变。
 - 需要 `gh` 认证和仓库访问；issue 创建/更新失败会让该 packet 失败并保留 `requirement-pending` 状态供检查。
+
+### 需要人工处理标签
+
+PR 和需求 issue 共用 `workflow:needs-action`。它的含义是**“球在维护者那边”**：有新内容需要人看，且工作流不会自行继续。所以它跟随讨论的回合，而不是工作流内部状态：
+
+- **授权人类评论立即移除**（内容不限）：`@workflow` 命令、`@codex review`、提问、备注、变更请求都算人已经行动。
+- **只有同时满足两点才加回**：工作流在等维护者（合并/返修/停止决定、澄清提问、新 revision/head 待检查），**且**存在比最近一条人类评论更新的活动（工作流回复、Codex review/评论、新推送的 head）。
+- 工作流自己工作时保持关闭：engineering、review、CI 等待、自动重试退避。
+- 验证：新 head 已发布但 review 还没跑完时标签是关的；`ready` 后工作流开始等维护者决定，标签才出现。
+
+作者判定完全确定性，不用模型：`OWNER` / `MEMBER` / `COLLABORATOR` 且正文没有 `[role=codex]` / `<!-- dsh-workflow -->` 标记的评论算人类；机器人账号、Codex 标记和工作流自己的评论（带不可见 `<!-- dsh-workflow -->` 标记）算活动；未授权评论两者都不算，永远不会移动标签。新增/移除幂等，并以 GitHub 当前标签为准，崩溃或中断留下的旧标签会在下一次轮询被纠正。
+
+维护者只需一个查询就能列出所有球在自己这边的条目（issue 与 PR 都包含）：
+
+```bash
+gh search issues --repo <owner>/<name> --label workflow:needs-action --state open
+```
+
+GitHub 网页/搜索语法等价于 `is:open label:workflow:needs-action`。`pr-init` 的 `apply:true` 会创建该标签；缺失时添加会明确报错。
 
 ## 3. 定义、运行并只启动一个 producer
 

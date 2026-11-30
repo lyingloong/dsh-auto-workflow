@@ -91,7 +91,7 @@ async function issueComment(statePath, number, body, association = 'OWNER') {
   const issue = state.issues.find(value => value.number === number);
   assert.ok(issue, `review issue ${number}`);
   issue.comments = issue.comments ?? [];
-  issue.comments.push({ id: state.nextComment++, body, user: { login: 'maintainer' }, author_association: association });
+  issue.comments.push({ id: state.nextComment++, body, user: { login: 'maintainer' }, author_association: association, created_at: new Date().toISOString() });
   await writeFile(statePath, JSON.stringify(state));
 }
 
@@ -1755,4 +1755,94 @@ test('a rework notification omits undeclared items and groups one comment id', a
   assert.match(shared, /- #21 · partial — 错误处理完成，测试待补/);
   assert.match(shared, /  - 加错误处理/);
   assert.match(shared, /  - 补测试/);
+});
+
+
+test('needs-action follows the comment turn on a pull request', async t => {
+  const { store, item, prState } = await readyPr(t);
+  const label = 'workflow:needs-action';
+  const stateOf = async () => JSON.parse(await readFile(prState, 'utf8')).prs[0];
+  const poll = () => cli('pr-watch', { dataRef: store.ref(item.id), claimId: item.claimId });
+  assert.ok((await stateOf()).labels.includes(label), 'ready and no human comment yet');
+  // An authorized plain comment turns the label off without any reply.
+  await addPrComment(prState, { body: '我先看一下这个 diff' });
+  assert.equal((await poll()).outcome, 'waiting');
+  assert.ok(!(await stateOf()).labels.includes(label), 'a human comment turns the label off');
+  const count = (await stateOf()).comments.length;
+  await poll();
+  assert.ok(!(await stateOf()).labels.includes(label), 'a repeated poll never re-adds it');
+  assert.equal((await stateOf()).comments.length, count, 'no reply is posted or required');
+  // Codex findings are activity: the ball is back with the maintainer.
+  await addPrComment(prState, { body: '[role=codex] P2: 超时没有处理', login: 'codex', association: 'NONE' });
+  await poll();
+  assert.ok((await stateOf()).labels.includes(label), 'a Codex reply returns the label while waiting');
+  // Unauthorized commenters never move the ball.
+  await addPrComment(prState, { body: '@workflow merge', login: 'outsider', association: 'NONE' });
+  await poll();
+  assert.ok((await stateOf()).labels.includes(label), 'an unauthorized comment is ignored');
+  // Crash repair: a missing label is restored from GitHub state.
+  await mutatePrState(prState, pr => { pr.labels = (pr.labels ?? []).filter(value => value !== label); });
+  await poll();
+  assert.ok((await stateOf()).labels.includes(label), 'the next poll repairs a missing label');
+  // The maintainer's merge command turns it off and the pass keeps it off.
+  await addPrComment(prState, { body: '@workflow merge' });
+  assert.equal((await poll()).outcome, 'pass');
+  assert.ok(!(await stateOf()).labels.includes(label), 'an accepted command clears it');
+  await poll();
+  assert.ok(!(await stateOf()).labels.includes(label), 'autonomous progress keeps it off');
+});
+
+test('needs-action stays off through rework engineering and review, then returns', async t => {
+  const { store, item, prState } = await readyPr(t);
+  const label = 'workflow:needs-action';
+  const labels = async () => JSON.parse(await readFile(prState, 'utf8')).prs[0].labels;
+  await addPrComment(prState, { body: '@workflow 按 review 意见修' });
+  const watched = await cli('pr-watch', { dataRef: store.ref(item.id), claimId: item.claimId });
+  assert.equal(watched.outcome, 'interpret');
+  await cli('pr-intent-apply', {
+    dataRef: store.ref(item.id), claimId: item.claimId, action: 'revise',
+    commentId: watched.output.command.commentId, head: watched.output.head, summary: '按 review 修', cited: [], actor: 'maintainer',
+  });
+  assert.ok(!(await labels()).includes(label), 'the command hands the turn to the workflow');
+  const running = await store.get(item.id);
+  const artifact = await implement(store, { ...running, cwd: running.worktreePath }, { contents: 'reworked\n' });
+  await publish(store, item.id, item.claimId);
+  assert.ok(!(await labels()).includes(label), 'publishing the new head keeps it off');
+  await cli('notify-pr-rework', { dataRef: store.ref(item.id), claimId: item.claimId });
+  assert.ok(!(await labels()).includes(label), 'the notification does not start the human turn while review runs');
+  await pass(store, item, artifact);
+  assert.ok(!(await labels()).includes(label), 'review keeps it off');
+  await mergeBrief(store, item.id, item.claimId);
+  await ready(store, item.id, item.claimId);
+  assert.ok((await labels()).includes(label), 'back once the workflow waits for the maintainer');
+  await cli('pr-watch', { dataRef: store.ref(item.id), claimId: item.claimId });
+  assert.ok((await labels()).includes(label), 'and the next poll keeps it');
+});
+
+test('needs-action follows the comment turn on a requirement issue', async t => {
+  const base = await fixture(t);
+  const { state } = useFakeGh(t, base.root);
+  const { envelope, item } = await pendingReview(base.store);
+  const label = 'workflow:needs-action';
+  await cli('publish-requirement-issue', envelope);
+  const number = (await base.store.get(item.id)).github.number;
+  const labels = async () => JSON.parse(await readFile(state, 'utf8')).issues[0].labels;
+  assert.ok((await labels()).includes(label), 'a published revision asks for a decision');
+  // A plain authorized comment turns it off even though it is not a command.
+  await issueComment(state, number, '这个方向我再想想');
+  assert.equal((await cli('check-requirement-issue', envelope)).outcome, 'waiting');
+  assert.ok(!(await labels()).includes(label), 'a human comment turns it off');
+  // Codex commentary is activity; waiting returns the label.
+  await issueComment(state, number, '[role=codex] P2: 缺少错误路径', 'NONE');
+  await cli('check-requirement-issue', envelope);
+  assert.ok((await labels()).includes(label), 'a Codex comment returns the label');
+  // Unauthorized comments never move the ball.
+  await issueComment(state, number, '路过评论', 'NONE');
+  await cli('check-requirement-issue', envelope);
+  assert.ok((await labels()).includes(label), 'an unauthorized comment is ignored');
+  // The workflow's own revision notification is activity too.
+  await issueComment(state, number, '@workflow 按 Codex 意见改');
+  const interpret = await cli('check-requirement-issue', envelope);
+  assert.equal(interpret.outcome, 'interpret');
+  assert.ok(!(await labels()).includes(label), 'an accepted command clears it while work starts');
 });

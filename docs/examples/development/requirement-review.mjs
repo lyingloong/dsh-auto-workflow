@@ -6,6 +6,7 @@ import path from 'node:path';
 import { writeFile, rm } from 'node:fs/promises';
 import { gh, ghJson, repoCoordinates } from './github.mjs';
 import { NEEDS_ACTION_LABEL } from './pr-feedback.mjs';
+import { markWorkflowComment, needsAction } from './needs-action.mjs';
 
 export const REVIEW_LABEL = 'workflow:requirement-review';
 export const APPROVED_LABEL = 'workflow:requirement-approved';
@@ -75,7 +76,7 @@ async function acknowledgeStale(store, item, comments, claimId) {
     .filter(comment => !operated.has(Number(comment.id)))
     .sort((a, b) => Number(a.id) - Number(b.id))
     .slice(0, 2);
-  if (!stale.length) return item;
+  if (!stale.length) return { item, replied: 0 };
   const replies = [];
   for (const comment of stale) {
     const at = commentTime(comment);
@@ -94,14 +95,14 @@ async function acknowledgeStale(store, item, comments, claimId) {
         `已收到评论 #${Number(comment.id)}（授权命令），但它早于当前 revision 审批窗口，未自动应用。`,
         `当前需求 revision 为 ${item.revision}（${item.status}）。如需按当前 revision 处理，请重新评论 \`@workflow <具体指令>\`，或评论 \`@workflow 确认按当前 revision 处理\` 复用最近一条旧指令；不会静默应用旧命令。`,
       ].join('\n\n');
-    await gh(store.config.repoRoot, 'issue', 'comment', String(item.github.number), '--body', body);
+    await gh(store.config.repoRoot, 'issue', 'comment', String(item.github.number), '--body', markWorkflowComment(body));
     replies.push({
       commentId: Number(comment.id), status: queued ? 'queued' : 'stale', revision: item.revision, currentRevision: item.revision,
       targetRevision: during?.targetRevision ?? null, operationId: during?.operationId ?? null,
       body: String(comment.body ?? '').slice(0, 2000), acknowledgedAt: new Date().toISOString(),
     });
   }
-  return store.recordRequirementAcks(item.id, claimId, { acknowledged: replies, stale: replies });
+  return { item: await store.recordRequirementAcks(item.id, claimId, { acknowledged: replies, stale: replies }), replied: replies.length };
 }
 
 /** Deterministic public redaction: paths, emails, tokens, private addresses. */
@@ -248,10 +249,14 @@ export async function check(store, id, claimId) {
   const { owner, name } = await repoCoordinates(store);
   const cwd = store.config.repoRoot, number = item.github.number;
   const comments = await listComments(cwd, { owner, name }, number);
-  item = await acknowledgeStale(store, item, comments, claimId);
-  // While pending, the only autonomous outcome is "waiting for a maintainer".
+  const acked = await acknowledgeStale(store, item, comments, claimId);
+  item = acked.item;
+  // While pending the workflow waits for a maintainer, but the label follows the
+  // turn: an authorized comment turns it off until newer activity answers it.
   const labels = await issueLabels(cwd, number);
-  await syncNeedsAction(cwd, 'issue', number, labels, true);
+  await syncNeedsAction(cwd, 'issue', number, labels, acked.replied > 0 || needsAction({
+    waiting: true, comments, activityAt: item.github.publishedAt,
+  }));
   const decisions = comments
     .filter(comment => Number(comment.id) > Number(item.github.commentFloor ?? 0))
     .filter(comment => AUTHORIZED.has(String(comment.author_association ?? '').toUpperCase()))
@@ -303,7 +308,7 @@ export async function check(store, id, claimId) {
   const login = comment.user?.login ?? comment.author?.login ?? 'unknown';
   const actor = `github:${login}`;
   if (action === 'reject' && note === '') {
-    await gh(cwd, 'issue', 'comment', String(number), '--body', '拒绝需要一句理由，例如：`@workflow reject 与已有需求重复`。');
+    await gh(cwd, 'issue', 'comment', String(number), '--body', markWorkflowComment('拒绝需要一句理由，例如：`@workflow reject 与已有需求重复`。'));
     const floor = Math.max(Number(item.github.commentFloor ?? 0), Number(comment.id) || 0);
     await store.advanceIssueFloor(id, claimId, floor);
     return { item: await store.get(id), outcome: 'waiting', reason: 'missing-rejection-reason' };
@@ -322,9 +327,9 @@ export async function check(store, id, claimId) {
   if (currentLabels.has(NEEDS_ACTION_LABEL)) args.push('--remove-label', NEEDS_ACTION_LABEL);
   args.push('--add-label', action === 'approve' ? APPROVED_LABEL : REJECTED_LABEL);
   await gh(cwd, ...args);
-  await gh(cwd, 'issue', 'comment', String(number), '--body', action === 'approve'
+  await gh(cwd, 'issue', 'comment', String(number), '--body', markWorkflowComment(action === 'approve'
     ? `已批准 revision ${item.revision}（${login}）。工作流继续实现。`
-    : `已拒绝 revision ${item.revision}（${login}）：${note}`);
+    : `已拒绝 revision ${item.revision}（${login}）：${note}`));
   if (action === 'approve') await gh(cwd, 'issue', 'close', String(number));
   return { item: saved, outcome: action === 'approve' ? 'approved' : 'rejected' };
 }
@@ -341,10 +346,10 @@ async function syncIssueDecision(store, item, action) {
   if (action === 'revise') args.push('--add-label', REJECTED_LABEL);
   await gh(cwd, ...args);
   if (action === 'approve') {
-    await gh(cwd, 'issue', 'comment', String(number), '--body', `已批准 revision ${item.revision}，工作流继续实现。`);
+    await gh(cwd, 'issue', 'comment', String(number), '--body', markWorkflowComment(`已批准 revision ${item.revision}，工作流继续实现。`));
     await gh(cwd, 'issue', 'close', String(number));
   } else if (action === 'revise') {
-    await gh(cwd, 'issue', 'comment', String(number), '--body', `已按命令进入 revision ${item.revision + 1} 修订，完成后会回复请检查。`);
+    await gh(cwd, 'issue', 'comment', String(number), '--body', markWorkflowComment(`已按命令进入 revision ${item.revision + 1} 修订，完成后会回复请检查。`));
   }
 }
 
@@ -396,7 +401,7 @@ export async function notifyRevision(store, id, claimId) {
       ...(items.length ? ['引用反馈：', ...items.map(entry => `- #${entry.commentId}${entry.snippet ? ` · ${entry.snippet}` : ''}${entry.request ? `：${entry.request}` : ''}`), ''] : []),
       '如仍需修改，请评论 `@workflow <具体意见>`；确认后评论 `@workflow approve`。',
     ].join('\n');
-    await gh(store.config.repoRoot, 'issue', 'comment', String(item.github.number), '--body', body);
+    await gh(store.config.repoRoot, 'issue', 'comment', String(item.github.number), '--body', markWorkflowComment(body));
     // The new revision asks the maintainer to check it, so it needs an answer.
     await syncNeedsAction(store.config.repoRoot, 'issue', item.github.number, await issueLabels(store.config.repoRoot, item.github.number), true);
     item.notifiedRevision = item.revision;

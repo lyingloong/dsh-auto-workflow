@@ -49,7 +49,7 @@ Human 等待不占工作槽，不阻挡其他 packet、producer 或新到达的�
 | 工程轮次绑定 | `begin-engineering` 消耗上轮 admission 并增加 `engineeringEpoch`；snapshot 校验冻结的 revision + epoch，拒绝旧轮响应。长期 `claimId` 不是单轮能力凭证。 |
 | 不可变实现与 review | 每轮实现、审查都是新记录；review/merge approval 绑定精确需求 revision、artifact 和 commit。脏 worktree 或改变的 HEAD 会阻止继续。 |
 | review admission | snapshot 原子切到 `reviewing` 并清空旧 admission；`review-input` 对当前 artifact/commit 只 admission 一次，`record-review` 必须匹配 admission。已 review 返回 `reviewed` 续接 brief，旧 artifact 返回 `superseded`；缺 review 的 stranded `human-pending` 会审计恢复为 `reviewing`。 |
-| 人工待办标签 | PR 与 issue 共用 `workflow:needs-action`，只在工作流必须等人回答时存在；添加/移除幂等，以 GitHub 当前标签纠正崩溃残留。返修通知只列已声明结果，未声明不打印占位符，同一评论 id 合并为一行。 |
+| 人工待办标签 | PR 与 issue 共用 `workflow:needs-action`，表示“球在维护者那边”：授权人类评论立即移除；只有在工作流等人且存在更新的活动（工作流回复、Codex 评论、新 head/revision）时才加回。作者/时间判定纯确定性，未授权评论不影响；以 GitHub 当前标签幂等纠正崩溃残留。返修通知只列已声明结果，未声明不打印占位符，同一评论 id 合并为一行。 |
 | typed busy | 只有 10 秒内未获得业务锁、受保护操作尚未开始时，才产生 `BusinessBusy`。driver 返回 `busy` 和原解析输入，图经 1 秒 gate 只重试该命令；不重跑前面的模型或不确定副作用。 |
 | 本地一致性 | 唯一临时文件 + rename 更新单文件，目录锁协调本地进程；多文件不是一个事务，锁不会自动被夺取。 |
 | 路径 | 限制 ID 字符、验证引用和所有权路径，拒绝 traversal/symlink 别名。每目标仓库只用一个项目外的绝对 canonical 数据 root。不是恶意文件系统的安全沙箱。 |

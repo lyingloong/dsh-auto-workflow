@@ -138,7 +138,7 @@ mid/high 风险的挖掘需求在**业务仓库的 issue**上审批，每个需�
 6. `<details>`：脱敏后的完整证据、file:line 和备选方案。
 
 - 标签：`workflow:requirement-review`（待审）、`workflow:requirement-approved`、`workflow:requirement-rejected`。
-- `workflow:needs-action`：PR 与 issue 共用，只表示“工作流在等人回答，自己不会继续”。添加：PR 等待合并/返修/停止决定、返修新 head 待检查、需求待审、意图判定失败或提问澄清、重试耗尽。移除：决定已记录、合并/关闭、需求已决、重新全自动。以当前标签为准，崩溃留下的旧标签下次轮询纠正。
+- `workflow:needs-action`：PR 与 issue 共用，含义是“球在维护者那边”。授权人类评论（内容不限）立即移除；只有工作流在等人、且存在比最近人类评论更新的活动（工作流回复、Codex 评论、新 head/revision）时才加回。工作流自己干活（engineering/review/CI 等待/退避）时保持关闭；机器人/Codex 评论算活动，未授权评论不影响。以当前标签为准，崩溃残留下次轮询纠正。
 - 只有 OWNER / MEMBER / COLLABORATOR 的评论生效；拒绝必须带理由，否则工作流回评论要求补充。
 - 决定按 revision 绑定：发布前已有的评论不计入，返修后工作流更新同一 issue 并重新打开；旧 revision 的评论不能批准新内容。
 - **发布前确定性脱敏**：绝对路径、用户主目录、邮箱、长令牌和私有地址替换为占位符；审批对象是脱敏后的公开版，执行以本地记录为准。

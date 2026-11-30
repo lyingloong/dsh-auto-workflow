@@ -8,6 +8,7 @@ import { git, checkedWorktree, targetReady, ancestor, commitId, clean } from './
 import { gh, ghJson, repoCoordinates, classifyGitHubError, githubBackoff, GITHUB_RETRY_LIMIT } from './github.mjs';
 import { redactForPublic, REVIEW_LABEL, APPROVED_LABEL, REJECTED_LABEL, REQUIREMENT_LABELS } from './requirement-review.mjs';
 import { MERGE_LABEL, MERGE_INTENT_LABEL, NEEDS_ACTION_LABEL, AUTHORIZED_ASSOCIATIONS, evaluateFeedback } from './pr-feedback.mjs';
+import { markWorkflowComment, needsAction } from './needs-action.mjs';
 
 const PR_FIELDS = 'number,url,state,isDraft,headRefOid,mergeCommit,mergedAt,closed,reviewDecision,body,labels,statusCheckRollup';
 const STAGES = new Set(['implementing', 'verifying', 'reviewing', 'repairing', 'merge-ready', 'blocked']);
@@ -252,6 +253,30 @@ function waitingReason(feedback) {
   return 'No authorized verdict yet';
 }
 
+/**
+ * True when the next move is a maintainer's, not the workflow's. A passing PR
+ * whose merge policy is already satisfied is autonomous even while CI finishes.
+ */
+function awaitingHuman(feedback) {
+  if (!feedback) return false;
+  if (feedback.unresolved > 0) return true;
+  if (feedback.ci === 'fail') return true;
+  if (feedback.verdict !== 'pass') return true;
+  return !feedback.mergeSatisfied;
+}
+
+/** Comment-turn label decision for a PR. */
+function watchedNeedsAction(feedback, pr) {
+  if (!feedback) return false;
+  return needsAction({
+    waiting: awaitingHuman(feedback),
+    comments: feedback.comments,
+    reviews: feedback.reviews,
+    // A pushed head is activity even before any workflow comment exists.
+    activityAt: pr?.headAt ?? null,
+  });
+}
+
 function retryState(item) {
   const value = item.pr?.retry;
   return value && typeof value === 'object' ? value : null;
@@ -368,7 +393,7 @@ async function acknowledgePrStale(store, item, feedback) {
         `已收到评论 #${Number(entry.id)}（授权命令），但它针对旧 head（${target ? `\`${target}\`` : '未标记 / 早于当前反馈窗口'}），当前 head 是 \`${String(feedback.head).slice(0, 12)}\`，因此没有自动应用。`,
         `如需按当前 head 处理，请重新评论 \`@workflow <具体指令>\`，或评论 \`@workflow 确认按当前 head 处理\` 复用最近一条旧指令；不会静默应用旧命令。`,
       ].join('\n\n');
-    await gh(store.config.repoRoot, 'pr', 'comment', String(item.pr.number), '--body', body);
+    await gh(store.config.repoRoot, 'pr', 'comment', String(item.pr.number), '--body', markWorkflowComment(body));
     const entryRecord = {
       commentId: Number(entry.id), status: queued ? 'queued' : 'stale', head: feedback.head, currentHead: feedback.head,
       targetHead: target ?? during?.targetHead ?? null, operationId: during?.operationId ?? null,
@@ -492,7 +517,8 @@ export async function publish(store, id, claimId) {
     const state = protocolFor(item, { head: item.implementation.commit, base: store.config.baseBranch, stage: 'reviewing', next: 'review', order: '', ci: 'pending' });
     await updatePr(store, item, { create: true, state });
     await setMergeLabel(store, item.pr.number, false);
-    // A fresh draft PR is still moving on its own; nothing is blocked on a human.
+    // The head push is activity, but the review still runs on its own.
+    item.pr.headAt = new Date().toISOString();
     item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, false);
     item.pr.protocol = state;
     return { item, outcome: 'complete', pr: item.pr };
@@ -529,8 +555,11 @@ export async function ready(store, id, claimId) {
     item.pr = { ...item.pr, protocol: state, feedbackWindowStart: new Date().toISOString() };
     await updatePr(store, item, { state });
     await setMergeLabel(store, item.pr.number, false);
-    // Ready and waiting for the authorized merge/revise/stop decision.
-    item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, true);
+    // Ready and waiting for a maintainer decision; the pushed head counts as
+    // activity, so the label is on until their next comment.
+    item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, needsAction({
+      waiting: true, comments: await restComments(store, item.pr.number), activityAt: item.pr.headAt,
+    }));
     item.pr.readyAt = new Date().toISOString();
     item.pr.feedbackWindowStart = item.pr.feedbackWindowStart ?? item.pr.readyAt;
     item.pr.protocol = state;
@@ -631,9 +660,9 @@ export async function watch(store, id, claimId) {
       const outcome = feedback.verdict === 'revise' || feedback.unresolved > 0
         ? 'revise'
         : protocol.stage === 'merge-ready' ? 'pass' : 'waiting';
-      // pass/revise continue automatically; waiting means the workflow will not
-      // move until a maintainer answers.
-      item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, outcome === 'waiting');
+      // pass/revise continue automatically; while waiting, the label follows the
+      // comment turn: it comes back only after newer activity than a human reply.
+      item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, outcome === 'waiting' ? watchedNeedsAction(feedback, item.pr) : false);
       return { item, outcome, pr, feedback, reason: outcome === 'waiting' ? waitingReason(feedback) : null };
     } catch (error) {
       if (classifyGitHubError(error) !== 'transient') throw error;
@@ -723,7 +752,7 @@ export async function merge(store, id, claimId) {
       }
       if (feedback.verdict !== 'pass' || !['pass', 'none'].includes(feedback.ci) || !feedback.mergeSatisfied) {
         await syncProtocol(store, item, pr, feedback);
-        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, true);
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, watchedNeedsAction(feedback, item.pr));
         return { item, outcome: 'waiting', pr, feedback, reason: waitingReason(feedback) };
       }
       await verifyReviewedCommit(store, item);
@@ -755,7 +784,7 @@ export async function merge(store, id, claimId) {
       }
       if (feedback.verdict !== 'pass' || !['pass', 'none'].includes(feedback.ci) || !feedback.mergeSatisfied) {
         await syncProtocol(store, item, pr, feedback);
-        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, true);
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, watchedNeedsAction(feedback, item.pr));
         return { item, outcome: 'waiting', pr, feedback, reason: waitingReason(feedback) };
       }
       try {
@@ -781,7 +810,8 @@ export async function merge(store, id, claimId) {
       pr = normalisePr(await viewPr(store, item.pr.number));
       item.pr = { ...item.pr, ...pr };
       if (pr.state !== 'MERGED') {
-        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, true);
+        // The merge response was lost; the next poll re-reads by itself.
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
         return { item, outcome: 'waiting', pr, feedback, reason: 'GitHub did not report the PR as merged yet' };
       }
       item.pr.mergeDecision = {
@@ -830,11 +860,11 @@ export async function applyIntent(store, id, claimId, { action, commentId, head,
   if (number && action === 'merge') {
     // The merge intent is recorded; the workflow proceeds to the gate by itself.
     await setNeedsAction(store, number, item.pr?.labels, false);
-    await gh(store.config.repoRoot, 'pr', 'comment', String(number), '--body', `已收到合并意图（评论 #${commentId}，head \`${targetHead}\`）。CI、未解决 thread 和合并策略通过后合并；如仍需修改请重新评论。`);
+    await gh(store.config.repoRoot, 'pr', 'comment', String(number), '--body', markWorkflowComment(`已收到合并意图（评论 #${commentId}，head \`${targetHead}\`）。CI、未解决 thread 和合并策略通过后合并；如仍需修改请重新评论。`));
   }
   if (number && action === 'revise') {
     await setNeedsAction(store, number, item.pr?.labels, false);
-    await gh(store.config.repoRoot, 'pr', 'comment', String(number), '--body', `已收到返修指令（评论 #${commentId}，head \`${targetHead}\`）。完成后会回复新的 head 和逐条处理结果。`);
+    await gh(store.config.repoRoot, 'pr', 'comment', String(number), '--body', markWorkflowComment(`已收到返修指令（评论 #${commentId}，head \`${targetHead}\`）。完成后会回复新的 head 和逐条处理结果。`));
   }
   if (number && (action === 'stop' || action === 'clarify')) {
     const body = error
@@ -842,7 +872,7 @@ export async function applyIntent(store, id, claimId, { action, commentId, head,
       : action === 'stop'
         ? '已收到停止指令，保持当前状态，等待下一步明确命令。'
         : '无法根据这条评论自动判定。请使用明确命令：`@workflow merge`、`@workflow revise`，或直接说明要修改的具体点。';
-    await gh(store.config.repoRoot, 'pr', 'comment', String(number), '--body', body);
+    await gh(store.config.repoRoot, 'pr', 'comment', String(number), '--body', markWorkflowComment(body));
     // A stop is a recorded decision; a clarification still blocks on a human.
     await setNeedsAction(store, number, item.pr?.labels, action === 'clarify');
   }
@@ -896,11 +926,12 @@ export async function notifyRework(store, id, claimId) {
       ...(lines.length ? ['逐条反馈：', ...lines, ''] : []),
       '如需继续修改，请评论 `@workflow <具体意见>`；确认合并请使用配置的合并命令。',
     ].join('\n');
-    await gh(store.config.repoRoot, 'pr', 'comment', String(item.pr.number), '--body', body);
-    // The new head explicitly asks the maintainer to check it. Best effort: the
-    // comment is already posted, so a label failure must not make the retry
-    // duplicate it; pr-watch repairs the label from fresh state.
-    try { item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, true); }
+    await gh(store.config.repoRoot, 'pr', 'comment', String(item.pr.number), '--body', markWorkflowComment(body));
+    // The review still runs on this head, so the ball is not with the maintainer
+    // yet; pr-watch re-adds the label once the workflow waits on them again.
+    // Best effort: the comment is already posted, so a label failure must not
+    // make a retry duplicate it.
+    try { item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, false); }
     catch (error) { item.pr.needsActionError = String(error.message).slice(0, 300); }
     item.pr.notifiedHead = head;
     complete();
