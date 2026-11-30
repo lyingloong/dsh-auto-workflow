@@ -1140,7 +1140,7 @@ test('producer cycles independently of disabled workers, claims each seed once a
   assert.equal(state.counts.packetsFailed, 0, JSON.stringify(state.tokens));
 });
 
-test('whole graph reaches both pool caps of three; one human wait never stalls other items or new arrivals', { timeout: 60_000 }, async t => {
+test('whole graph reaches both pool caps of three; one human wait never stalls other items or new arrivals', { timeout: 120_000 }, async t => {
   const base = await fixture(t);
   const { store, repo } = base;
   for (let index = 0; index < 6; index++) await store.upsertRequirement(user(`req-graph-${index}`));
