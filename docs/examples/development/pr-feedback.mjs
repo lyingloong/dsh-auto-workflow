@@ -9,6 +9,8 @@
  */
 export const MERGE_LABEL = 'workflow:merge-ready';
 export const MERGE_INTENT_LABEL = 'workflow:merge';
+/** Cross-cutting "a human must answer before this moves" label (PRs and issues). */
+export const NEEDS_ACTION_LABEL = 'workflow:needs-action';
 export const MERGE_POLICIES = ['comment', 'auto', 'label'];
 export const AUTHORIZED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 

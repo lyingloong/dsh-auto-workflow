@@ -5,11 +5,32 @@ import os from 'node:os';
 import path from 'node:path';
 import { writeFile, rm } from 'node:fs/promises';
 import { gh, ghJson, repoCoordinates } from './github.mjs';
+import { NEEDS_ACTION_LABEL } from './pr-feedback.mjs';
 
 export const REVIEW_LABEL = 'workflow:requirement-review';
 export const APPROVED_LABEL = 'workflow:requirement-approved';
 export const REJECTED_LABEL = 'workflow:requirement-rejected';
-export const REQUIREMENT_LABELS = [REVIEW_LABEL, APPROVED_LABEL, REJECTED_LABEL];
+export const REQUIREMENT_LABELS = [REVIEW_LABEL, APPROVED_LABEL, REJECTED_LABEL, NEEDS_ACTION_LABEL];
+
+/** Idempotent cross-cutting label: only the workflow's own two labels may move. */
+async function syncNeedsAction(cwd, kind, number, labels, wanted) {
+  if (!number) return wanted;
+  const has = (labels ?? []).includes(NEEDS_ACTION_LABEL);
+  if (has === wanted) return wanted;
+  try {
+    await gh(cwd, kind, 'edit', String(number), wanted ? '--add-label' : '--remove-label', NEEDS_ACTION_LABEL);
+  } catch (error) {
+    if (wanted) throw new Error(`Cannot add ${NEEDS_ACTION_LABEL}; run pr-init with apply=true first. ${error.message}`);
+    // Removing a label that is already absent is not a failure.
+    if (!/not found|does not have|no label/i.test(String(error.message))) throw error;
+  }
+  return wanted;
+}
+
+async function issueLabels(cwd, number) {
+  const current = await ghJson(cwd, ['issue', 'view', String(number), '--json', 'labels']);
+  return (current.labels ?? []).map(label => typeof label === 'string' ? label : label.name).filter(Boolean);
+}
 
 const AUTHORIZED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const DECISION = /^\s*@workflow\s+(approve|reject)\b([\s\S]*)$/i;
@@ -186,12 +207,13 @@ export async function publish(store, id, claimId) {
       const labels = new Set((current.labels ?? []).map(label => label.name));
       const args = ['issue', 'edit', String(number), '--title', title, '--body-file', file];
       if (!labels.has(REVIEW_LABEL)) args.push('--add-label', REVIEW_LABEL);
+      if (!labels.has(NEEDS_ACTION_LABEL)) args.push('--add-label', NEEDS_ACTION_LABEL);
       for (const label of [APPROVED_LABEL, REJECTED_LABEL]) if (labels.has(label)) args.push('--remove-label', label);
       await gh(cwd, ...args);
       if (String(current.state ?? '').toUpperCase() !== 'OPEN') await gh(cwd, 'issue', 'reopen', String(number));
       url = current.url ?? url;
     } else {
-      const output = await gh(cwd, 'issue', 'create', '--title', title, '--body-file', file, '--label', REVIEW_LABEL);
+      const output = await gh(cwd, 'issue', 'create', '--title', title, '--body-file', file, '--label', REVIEW_LABEL, '--label', NEEDS_ACTION_LABEL);
       const created = output.split('\n').map(line => line.trim()).filter(Boolean).at(-1) ?? '';
       number = parseIssueNumber(created);
       if (!number) throw new Error(`Cannot parse the created issue URL: ${created.slice(0, 200)}`);
@@ -212,8 +234,14 @@ export async function publish(store, id, claimId) {
 /** Read the latest authorized decision comment and apply it to the requirement. */
 export async function check(store, id, claimId) {
   let item = await store.get(id);
-  if (item.status === 'ready') return { item, outcome: 'approved' };
-  if (item.status === 'requirement-revision') return { item, outcome: 'rejected' };
+  if (item.status === 'ready') {
+    if (item.github?.number) await syncNeedsAction(store.config.repoRoot, 'issue', item.github.number, await issueLabels(store.config.repoRoot, item.github.number), false);
+    return { item, outcome: 'approved' };
+  }
+  if (item.status === 'requirement-revision') {
+    if (item.github?.number) await syncNeedsAction(store.config.repoRoot, 'issue', item.github.number, await issueLabels(store.config.repoRoot, item.github.number), false);
+    return { item, outcome: 'rejected' };
+  }
   if (item.status !== 'requirement-pending') throw new Error('Requirement is not pending review');
   if (!item.github?.number) throw new Error('Requirement has no review issue; publish it first');
   if (item.github.revision !== item.revision) throw new Error('Requirement revision changed after review publication');
@@ -221,6 +249,9 @@ export async function check(store, id, claimId) {
   const cwd = store.config.repoRoot, number = item.github.number;
   const comments = await listComments(cwd, { owner, name }, number);
   item = await acknowledgeStale(store, item, comments, claimId);
+  // While pending, the only autonomous outcome is "waiting for a maintainer".
+  const labels = await issueLabels(cwd, number);
+  await syncNeedsAction(cwd, 'issue', number, labels, true);
   const decisions = comments
     .filter(comment => Number(comment.id) > Number(item.github.commentFloor ?? 0))
     .filter(comment => AUTHORIZED.has(String(comment.author_association ?? '').toUpperCase()))
@@ -285,9 +316,10 @@ export async function check(store, id, claimId) {
     expectedRevision: item.github.revision,
   });
   const current = await ghJson(cwd, ['issue', 'view', String(number), '--json', 'labels']);
-  const labels = new Set((current.labels ?? []).map(label => label.name));
+  const currentLabels = new Set((current.labels ?? []).map(label => label.name));
   const args = ['issue', 'edit', String(number)];
-  if (labels.has(REVIEW_LABEL)) args.push('--remove-label', REVIEW_LABEL);
+  if (currentLabels.has(REVIEW_LABEL)) args.push('--remove-label', REVIEW_LABEL);
+  if (currentLabels.has(NEEDS_ACTION_LABEL)) args.push('--remove-label', NEEDS_ACTION_LABEL);
   args.push('--add-label', action === 'approve' ? APPROVED_LABEL : REJECTED_LABEL);
   await gh(cwd, ...args);
   await gh(cwd, 'issue', 'comment', String(number), '--body', action === 'approve'
@@ -303,6 +335,7 @@ async function syncIssueDecision(store, item, action) {
   const labels = new Set((current.labels ?? []).map(label => label.name));
   const args = ['issue', 'edit', String(number)];
   if (labels.has(REVIEW_LABEL)) args.push('--remove-label', REVIEW_LABEL);
+  if (labels.has(NEEDS_ACTION_LABEL)) args.push('--remove-label', NEEDS_ACTION_LABEL);
   if (action === 'approve') args.push('--add-label', APPROVED_LABEL);
   else if (labels.has(APPROVED_LABEL)) args.push('--remove-label', APPROVED_LABEL);
   if (action === 'revise') args.push('--add-label', REJECTED_LABEL);
@@ -333,6 +366,8 @@ export async function applyIntent(store, id, claimId, { action, commentId, revis
         ? '已收到停止指令，保持当前审批状态。'
         : '无法根据这条评论自动判定。请使用明确命令（`@workflow approve` / `@workflow reject <理由>`），或直接说明要修改的具体点。';
     await gh(store.config.repoRoot, 'issue', 'comment', String(item.github.number), '--body', body);
+    // A recorded stop is a decision; a clarification request still needs an answer.
+    await syncNeedsAction(store.config.repoRoot, 'issue', item.github.number, await issueLabels(store.config.repoRoot, item.github.number), action === 'clarify');
   }
   const outcome = action === 'approve' ? 'approved' : action === 'revise' ? 'revision' : 'waiting';
   return { item: await store.get(id), outcome };
@@ -362,6 +397,8 @@ export async function notifyRevision(store, id, claimId) {
       '如仍需修改，请评论 `@workflow <具体意见>`；确认后评论 `@workflow approve`。',
     ].join('\n');
     await gh(store.config.repoRoot, 'issue', 'comment', String(item.github.number), '--body', body);
+    // The new revision asks the maintainer to check it, so it needs an answer.
+    await syncNeedsAction(store.config.repoRoot, 'issue', item.github.number, await issueLabels(store.config.repoRoot, item.github.number), true);
     item.notifiedRevision = item.revision;
     complete();
     return { item, outcome: 'complete' };

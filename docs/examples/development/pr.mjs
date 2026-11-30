@@ -7,7 +7,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { git, checkedWorktree, targetReady, ancestor, commitId, clean } from './worktrees.mjs';
 import { gh, ghJson, repoCoordinates, classifyGitHubError, githubBackoff, GITHUB_RETRY_LIMIT } from './github.mjs';
 import { redactForPublic, REVIEW_LABEL, APPROVED_LABEL, REJECTED_LABEL, REQUIREMENT_LABELS } from './requirement-review.mjs';
-import { MERGE_LABEL, MERGE_INTENT_LABEL, AUTHORIZED_ASSOCIATIONS, evaluateFeedback } from './pr-feedback.mjs';
+import { MERGE_LABEL, MERGE_INTENT_LABEL, NEEDS_ACTION_LABEL, AUTHORIZED_ASSOCIATIONS, evaluateFeedback } from './pr-feedback.mjs';
 
 const PR_FIELDS = 'number,url,state,isDraft,headRefOid,mergeCommit,mergedAt,closed,reviewDecision,body,labels,statusCheckRollup';
 const STAGES = new Set(['implementing', 'verifying', 'reviewing', 'repairing', 'merge-ready', 'blocked']);
@@ -151,6 +151,24 @@ async function setMergeLabel(store, number, wanted) {
     // Removing a label that is already absent is not a failure.
     if (!/not found|does not have|no label/i.test(String(error.message))) throw error;
   }
+}
+
+/**
+ * Idempotent cross-cutting "a human must answer" label. The current labels come
+ * from the fresh PR read, so a stale label left by a crash is corrected on the
+ * next poll instead of being trusted from local state.
+ */
+async function setNeedsAction(store, number, labels, wanted) {
+  if (!number) return wanted;
+  const has = (labels ?? []).includes(NEEDS_ACTION_LABEL);
+  if (has === wanted) return wanted;
+  try {
+    await gh(store.config.repoRoot, 'pr', 'edit', String(number), wanted ? '--add-label' : '--remove-label', NEEDS_ACTION_LABEL);
+  } catch (error) {
+    if (wanted) throw new Error(`Cannot add ${NEEDS_ACTION_LABEL}; run pr-init with apply=true first. ${error.message}`);
+    if (!/not found|does not have|no label/i.test(String(error.message))) throw error;
+  }
+  return wanted;
 }
 
 async function writeProtocol(store, item, pr, state) {
@@ -474,6 +492,8 @@ export async function publish(store, id, claimId) {
     const state = protocolFor(item, { head: item.implementation.commit, base: store.config.baseBranch, stage: 'reviewing', next: 'review', order: '', ci: 'pending' });
     await updatePr(store, item, { create: true, state });
     await setMergeLabel(store, item.pr.number, false);
+    // A fresh draft PR is still moving on its own; nothing is blocked on a human.
+    item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, false);
     item.pr.protocol = state;
     return { item, outcome: 'complete', pr: item.pr };
   }), 'integration');
@@ -486,6 +506,7 @@ export async function ready(store, id, claimId) {
     const before = normalisePr(await viewPr(store, item.pr.number));
     item.pr = { ...item.pr, ...before };
     if (before.state === 'MERGED') {
+      item.pr.needsAction = await setNeedsAction(store, before.number, before.labels, false);
       await verifyExternalMerge(store, item);
       return { item, outcome: 'merged', pr: item.pr };
     }
@@ -493,6 +514,7 @@ export async function ready(store, id, claimId) {
     if (before.isDraft) await gh(store.config.repoRoot, 'pr', 'ready', String(before.number));
     item.pr = { ...item.pr, ...normalisePr(await viewPr(store, item.pr.number)) };
     if (item.pr.state === 'MERGED') {
+      item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, false);
       await verifyExternalMerge(store, item);
       return { item, outcome: 'merged', pr: item.pr };
     }
@@ -507,6 +529,8 @@ export async function ready(store, id, claimId) {
     item.pr = { ...item.pr, protocol: state, feedbackWindowStart: new Date().toISOString() };
     await updatePr(store, item, { state });
     await setMergeLabel(store, item.pr.number, false);
+    // Ready and waiting for the authorized merge/revise/stop decision.
+    item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, true);
     item.pr.readyAt = new Date().toISOString();
     item.pr.feedbackWindowStart = item.pr.feedbackWindowStart ?? item.pr.readyAt;
     item.pr.protocol = state;
@@ -562,23 +586,34 @@ export async function watch(store, id, claimId) {
     const retry = retryState(item);
     if (retry?.exhausted) {
       item.pr.protocol = attentionProtocol(item);
+      try { item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, true); }
+      catch { /* the API may still be down; the next poll repairs the label */ }
       return backoffResult(item, `GitHub retry exhausted: ${retry.lastError}`);
     }
-    if (retry && !retryDue(item)) return backoffResult(item, `GitHub backoff until ${retry.nextAttemptAt}`);
+    // Automated backoff needs no human; the next poll resumes by itself.
+    if (retry && !retryDue(item)) {
+      item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, false);
+      return backoffResult(item, `GitHub backoff until ${retry.nextAttemptAt}`);
+    }
     try {
       const pr = normalisePr(await viewPr(store, item.pr.number));
       item.pr = { ...item.pr, ...pr };
       clearGitHubRetry(item);
       if (pr.state === 'MERGED') {
         await setMergeLabel(store, pr.number, false);
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
         await verifyExternalMerge(store, item);
         return { item, outcome: 'merged', pr, feedback: null };
       }
       if (pr.state === 'CLOSED') {
         await setMergeLabel(store, pr.number, false);
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
         return { item, outcome: 'closed', pr, feedback: null, reason: 'PR was closed without merge' };
       }
-      if (pr.isDraft) return { item, outcome: 'waiting', pr, feedback: null, reason: 'PR is still a draft' };
+      if (pr.isDraft) {
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
+        return { item, outcome: 'waiting', pr, feedback: null, reason: 'PR is still a draft' };
+      }
       const feedback = await feedbackFor(store, item, pr);
       item.pr.feedback = {
         head: feedback.head, verdict: feedback.verdict, decision: feedback.decision,
@@ -588,12 +623,17 @@ export async function watch(store, id, claimId) {
       await acknowledgePrStale(store, item, feedback);
       const command = commandFor(item, feedback);
       if (command && feedback.verdict !== 'revise' && feedback.unresolved === 0) {
+        // The command was accepted; interpretation/apply happens in this packet.
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
         return { item, outcome: 'interpret', pr, feedback, command, evidence: feedback.evidence, head: feedback.head, reason: 'authorized natural-language command' };
       }
       const protocol = await syncProtocol(store, item, pr, feedback);
       const outcome = feedback.verdict === 'revise' || feedback.unresolved > 0
         ? 'revise'
         : protocol.stage === 'merge-ready' ? 'pass' : 'waiting';
+      // pass/revise continue automatically; waiting means the workflow will not
+      // move until a maintainer answers.
+      item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, outcome === 'waiting');
       return { item, outcome, pr, feedback, reason: outcome === 'waiting' ? waitingReason(feedback) : null };
     } catch (error) {
       if (classifyGitHubError(error) !== 'transient') throw error;
@@ -605,6 +645,10 @@ export async function watch(store, id, claimId) {
         // Best-effort visibility on GitHub; the local retry state is already the
         // authoritative record when the API is still down.
         try { await writeProtocol(store, item, item.pr, item.pr.protocol); await setMergeLabel(store, item.pr.number, false); } catch { /* persisted locally */ }
+      }
+      if (item.pr?.number) {
+        try { item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, Boolean(failed.exhausted)); }
+        catch { /* the API may still be down; the next poll repairs the label */ }
       }
       return backoffResult(item, `GitHub transient failure (${failed.failures}/${GITHUB_RETRY_LIMIT}): ${failed.lastError}`);
     }
@@ -626,6 +670,7 @@ export async function requestChanges(store, id, claimId, { feedback = null, reas
     item.approval = null;
     item.status = 'engineering-ready';
     item.pr = { ...(item.pr ?? {}), feedback: { ...(item.pr?.feedback ?? {}), last: feedback ?? null, lastAt: new Date().toISOString() } };
+    item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, false);
     if (item.pr.number) await setMergeLabel(store, item.pr.number, false);
     return { item, outcome: 'complete', feedback };
   }), 'integration');
@@ -642,29 +687,43 @@ export async function merge(store, id, claimId) {
     const retry = retryState(item);
     if (retry?.exhausted) {
       item.pr.protocol = attentionProtocol(item);
+      try { item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, true); }
+      catch { /* the API may still be down; the next poll repairs the label */ }
       return backoffResult(item, `GitHub retry exhausted: ${retry.lastError}`);
     }
-    if (retry && !retryDue(item)) return backoffResult(item, `GitHub backoff until ${retry.nextAttemptAt}`);
+    if (retry && !retryDue(item)) {
+      item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, false);
+      return backoffResult(item, `GitHub backoff until ${retry.nextAttemptAt}`);
+    }
     try {
       let pr = normalisePr(await viewPr(store, item.pr.number));
       item.pr = { ...item.pr, ...pr };
       clearGitHubRetry(item);
       if (pr.state === 'MERGED') {
         await setMergeLabel(store, pr.number, false);
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
         await verifyExternalMerge(store, item);
         return { item, outcome: 'merged', pr, feedback: null };
       }
-      if (pr.state === 'CLOSED') return { item, outcome: 'revise', pr, feedback: null, reason: 'PR was closed before merge' };
+      if (pr.state === 'CLOSED') {
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
+        return { item, outcome: 'revise', pr, feedback: null, reason: 'PR was closed before merge' };
+      }
       let feedback = await feedbackFor(store, item, pr);
       await acknowledgePrStale(store, item, feedback);
       const pending = commandFor(item, feedback);
-      if (pending) return { item, outcome: 'waiting', pr, feedback, reason: `Natural-language command #${pending.commentId} is pending interpretation` };
+      if (pending) {
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
+        return { item, outcome: 'waiting', pr, feedback, reason: `Natural-language command #${pending.commentId} is pending interpretation` };
+      }
       if (feedback.verdict === 'revise' || feedback.unresolved > 0) {
         await syncProtocol(store, item, pr, feedback);
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
         return { item, outcome: 'revise', pr, feedback };
       }
       if (feedback.verdict !== 'pass' || !['pass', 'none'].includes(feedback.ci) || !feedback.mergeSatisfied) {
         await syncProtocol(store, item, pr, feedback);
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, true);
         return { item, outcome: 'waiting', pr, feedback, reason: waitingReason(feedback) };
       }
       await verifyReviewedCommit(store, item);
@@ -674,20 +733,29 @@ export async function merge(store, id, claimId) {
       item.pr = { ...item.pr, ...pr };
       if (pr.state === 'MERGED') {
         await setMergeLabel(store, pr.number, false);
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
         await verifyExternalMerge(store, item);
         return { item, outcome: 'merged', pr, feedback };
       }
-      if (pr.state === 'CLOSED') return { item, outcome: 'revise', pr, feedback, reason: 'PR was closed during merge verification' };
+      if (pr.state === 'CLOSED') {
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
+        return { item, outcome: 'revise', pr, feedback, reason: 'PR was closed during merge verification' };
+      }
       feedback = await feedbackFor(store, item, pr);
       await acknowledgePrStale(store, item, feedback);
       const late = commandFor(item, feedback);
-      if (late) return { item, outcome: 'waiting', pr, feedback, reason: `Natural-language command #${late.commentId} arrived during merge verification` };
+      if (late) {
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
+        return { item, outcome: 'waiting', pr, feedback, reason: `Natural-language command #${late.commentId} arrived during merge verification` };
+      }
       if (feedback.verdict === 'revise' || feedback.unresolved > 0) {
         await syncProtocol(store, item, pr, feedback);
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
         return { item, outcome: 'revise', pr, feedback };
       }
       if (feedback.verdict !== 'pass' || !['pass', 'none'].includes(feedback.ci) || !feedback.mergeSatisfied) {
         await syncProtocol(store, item, pr, feedback);
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, true);
         return { item, outcome: 'waiting', pr, feedback, reason: waitingReason(feedback) };
       }
       try {
@@ -700,15 +768,22 @@ export async function merge(store, id, claimId) {
         item.pr = { ...item.pr, ...after };
         if (after.state === 'MERGED') {
           await setMergeLabel(store, after.number, false);
+          item.pr.needsAction = await setNeedsAction(store, after.number, after.labels, false);
           await verifyExternalMerge(store, item);
           return { item, outcome: 'merged', pr: after, feedback };
         }
-        if (after.state === 'CLOSED') return { item, outcome: 'revise', pr: after, feedback, reason: 'PR was closed during merge' };
+        if (after.state === 'CLOSED') {
+          item.pr.needsAction = await setNeedsAction(store, after.number, after.labels, false);
+          return { item, outcome: 'revise', pr: after, feedback, reason: 'PR was closed during merge' };
+        }
         throw error;
       }
       pr = normalisePr(await viewPr(store, item.pr.number));
       item.pr = { ...item.pr, ...pr };
-      if (pr.state !== 'MERGED') return { item, outcome: 'waiting', pr, feedback, reason: 'GitHub did not report the PR as merged yet' };
+      if (pr.state !== 'MERGED') {
+        item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, true);
+        return { item, outcome: 'waiting', pr, feedback, reason: 'GitHub did not report the PR as merged yet' };
+      }
       item.pr.mergeDecision = {
         policy: store.config.mergePolicy,
         verdict: feedback.verdict,
@@ -719,6 +794,7 @@ export async function merge(store, id, claimId) {
         mergeCommit: null,
       };
       await setMergeLabel(store, pr.number, false);
+      item.pr.needsAction = await setNeedsAction(store, pr.number, pr.labels, false);
       await verifyExternalMerge(store, item);
       item.pr.mergeDecision.mergeCommit = item.integration?.mergeCommit ?? null;
       return { item, outcome: 'merged', pr, feedback };
@@ -730,6 +806,10 @@ export async function merge(store, id, claimId) {
         : { ...(item.pr.protocol ?? protocolFor(item)), stage: 'verifying', next: 'check' };
       if (failed.exhausted && item.pr?.number) {
         try { await writeProtocol(store, item, item.pr, item.pr.protocol); await setMergeLabel(store, item.pr.number, false); } catch { /* persisted locally */ }
+      }
+      if (item.pr?.number) {
+        try { item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, Boolean(failed.exhausted)); }
+        catch { /* the API may still be down; the next poll repairs the label */ }
       }
       return backoffResult(item, `GitHub transient failure (${failed.failures}/${GITHUB_RETRY_LIMIT}); the next merge attempt re-reads the PR first: ${failed.lastError}`);
     }
@@ -748,9 +828,12 @@ export async function applyIntent(store, id, claimId, { action, commentId, head,
   const targetHead = String(head ?? item.pr?.headRefOid ?? '').slice(0, 12);
   if (action === 'revise' && number) await setMergeLabel(store, number, false);
   if (number && action === 'merge') {
+    // The merge intent is recorded; the workflow proceeds to the gate by itself.
+    await setNeedsAction(store, number, item.pr?.labels, false);
     await gh(store.config.repoRoot, 'pr', 'comment', String(number), '--body', `已收到合并意图（评论 #${commentId}，head \`${targetHead}\`）。CI、未解决 thread 和合并策略通过后合并；如仍需修改请重新评论。`);
   }
   if (number && action === 'revise') {
+    await setNeedsAction(store, number, item.pr?.labels, false);
     await gh(store.config.repoRoot, 'pr', 'comment', String(number), '--body', `已收到返修指令（评论 #${commentId}，head \`${targetHead}\`）。完成后会回复新的 head 和逐条处理结果。`);
   }
   if (number && (action === 'stop' || action === 'clarify')) {
@@ -760,6 +843,8 @@ export async function applyIntent(store, id, claimId, { action, commentId, head,
         ? '已收到停止指令，保持当前状态，等待下一步明确命令。'
         : '无法根据这条评论自动判定。请使用明确命令：`@workflow merge`、`@workflow revise`，或直接说明要修改的具体点。';
     await gh(store.config.repoRoot, 'pr', 'comment', String(number), '--body', body);
+    // A stop is a recorded decision; a clarification still blocks on a human.
+    await setNeedsAction(store, number, item.pr?.labels, action === 'clarify');
   }
   const outcome = action === 'merge' ? 'merge' : action === 'revise' ? 'revise' : 'waiting';
   return { item, outcome };
@@ -779,11 +864,28 @@ export async function notifyRework(store, id, claimId) {
       operation.completedAt = new Date().toISOString();
     };
     if (item.pr.notifiedHead === head) { complete(); return { item, outcome: 'complete', notified: false }; }
+    // Declared results only: an item the engineer did not map is not a failure,
+    // so it is omitted instead of printed as a placeholder. Several requests
+    // that share one comment id collapse into a single line.
     const mapping = new Map((item.implementation?.rework ?? []).map(row => [Number(row.commentId), row]));
-    const lines = (brief.items ?? []).map(entry => {
-      const row = mapping.get(Number(entry.commentId));
-      return `- #${entry.commentId} · ${row?.status ?? '未声明'}${row?.note ? ` — ${row.note}` : ''}`;
-    });
+    const grouped = new Map();
+    for (const entry of brief.items ?? []) {
+      const key = Number(entry.commentId);
+      const row = mapping.get(key);
+      if (!row || !row.status) continue;
+      const current = grouped.get(key) ?? { row, requests: [] };
+      for (const request of [entry.request, entry.snippet]) {
+        const requestText = String(request ?? '').trim();
+        if (requestText && !current.requests.includes(requestText)) current.requests.push(requestText);
+      }
+      grouped.set(key, current);
+    }
+    const lines = [];
+    for (const [commentId, { row, requests }] of grouped) {
+      const single = requests.length === 1 ? `（${requests[0]}）` : '';
+      lines.push(`- #${commentId} · ${row.status}${row.note ? ` — ${row.note}` : single}`);
+      if (requests.length > 1) for (const request of requests) lines.push(`  - ${request}`);
+    }
     const from = operation?.targetHead ?? brief.head;
     const body = [
       from
@@ -795,6 +897,11 @@ export async function notifyRework(store, id, claimId) {
       '如需继续修改，请评论 `@workflow <具体意见>`；确认合并请使用配置的合并命令。',
     ].join('\n');
     await gh(store.config.repoRoot, 'pr', 'comment', String(item.pr.number), '--body', body);
+    // The new head explicitly asks the maintainer to check it. Best effort: the
+    // comment is already posted, so a label failure must not make the retry
+    // duplicate it; pr-watch repairs the label from fresh state.
+    try { item.pr.needsAction = await setNeedsAction(store, item.pr.number, item.pr.labels, true); }
+    catch (error) { item.pr.needsActionError = String(error.message).slice(0, 300); }
     item.pr.notifiedHead = head;
     complete();
     return { item, outcome: 'complete' };
@@ -867,6 +974,7 @@ export async function initPr(store, { apply = false, manualGate = false } = {}) 
   const labels = [
     { name: MERGE_LABEL, color: '0E8A16', description: 'Verified by dsh-auto-workflow' },
     { name: MERGE_INTENT_LABEL, color: '1D76DB', description: 'Merge this PR with a merge commit (label policy)' },
+    { name: NEEDS_ACTION_LABEL, color: 'D93F0B', description: 'dsh-auto-workflow is waiting for a human decision' },
     { name: REVIEW_LABEL, color: 'FBCA04', description: 'Requirement waiting for a maintainer decision' },
     { name: APPROVED_LABEL, color: '0E8A16', description: 'Requirement review approved' },
     { name: REJECTED_LABEL, color: 'B60205', description: 'Requirement review rejected' },

@@ -2,6 +2,9 @@
 
 ## 未发布
 
+- 新增跨 PR/issue 的 `workflow:needs-action` 标签：仅在工作流必须等人回答时存在（PR 待合并/返修决定、返修新 head 待检查、需求待审、澄清提问、重试耗尽），决定记录或合并/关闭后移除；以 GitHub 当前标签为准，幂等且能纠正崩溃残留。`pr-init` 创建该标签，README 给出 `gh search issues --label workflow:needs-action` 查询。（#40）
+- 返修通知只列已声明的逐条结果：未声明不再打印“未声明”占位符，全部未声明时省略整段；同一评论 id 的多条请求合并为一行并列为子条目，不再重复。（#41）
+
 - review admission 改为显式、幂等状态：snapshot 原子切到 `reviewing` 并清空旧 admission；`review-input` 对当前 artifact/commit 只 admission 一次，已完成的 review 返回 `reviewed` 直接走 brief，旧 artifact 返回 `superseded` 结束该 token；`record-review` 只接受已 admission 的当前实现，阻止旧 review 在 snapshot 与 review-input 之间把状态翻成 `human-pending`。缺少 review 的 stranded `human-pending` 会写 `reviewRecovery` 审计并恢复 reviewer 路径。（#39）
 
 - 文档结构：开发示例的业务流程、验收记录收拢到 `docs/examples/development/`；README 改为可扩展的“Examples”索引，不再声称“唯一主示例”，通用文档只保留插件层内容并通过链接指向示例。

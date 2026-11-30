@@ -948,7 +948,7 @@ test('requirement review publishes one redacted issue and applies an authorized 
   assert.doesNotMatch(issue.body, /C:\\Users/);
   assert.doesNotMatch(issue.body, /owner@example\.com/);
   assert.doesNotMatch(issue.body, /ghp_/);
-  assert.deepEqual(issue.labels, ['workflow:requirement-review']);
+  assert.deepEqual(issue.labels, ['workflow:requirement-review', 'workflow:needs-action']);
   // Republishing the same revision updates that issue instead of opening another.
   await cli('publish-requirement-issue', envelope);
   assert.equal(JSON.parse(await readFile(state, 'utf8')).issues.length, 1);
@@ -1663,4 +1663,96 @@ test('record-review requires the current implementation to have been admitted', 
     artifactRef: artifact.artifactRef, commit: artifact.commit, decision: 'pass', summary: 'admitted', verification: 'n/a', reviewer: 'audit',
   });
   assert.equal(review.outcome, 'pass');
+});
+
+
+test('needs-action label tracks the PR human decision and repairs stale labels', async t => {
+  const { store, item, prState } = await readyPr(t);
+  const label = 'workflow:needs-action';
+  let fake = JSON.parse(await readFile(prState, 'utf8'));
+  assert.ok(fake.prs[0].labels.includes(label), 'ready PR waits for a decision');
+  // A repeated poll is a no-op, not a duplicate label.
+  await cli('pr-watch', { dataRef: store.ref(item.id), claimId: item.claimId });
+  fake = JSON.parse(await readFile(prState, 'utf8'));
+  assert.equal(fake.prs[0].labels.filter(value => value === label).length, 1);
+  assert.ok(fake.prs[0].labels.includes(label), 'waiting keeps the label');
+  // An exact merge command satisfies the policy; the workflow proceeds by itself.
+  await addPrComment(prState, { body: '@workflow merge' });
+  const passed = await cli('pr-watch', { dataRef: store.ref(item.id), claimId: item.claimId });
+  assert.equal(passed.outcome, 'pass');
+  fake = JSON.parse(await readFile(prState, 'utf8'));
+  assert.ok(!fake.prs[0].labels.includes(label), 'a recorded decision clears the label');
+  // Stale-label repair: put it back, then a passing poll corrects it.
+  await mutatePrState(prState, pr => { pr.labels = [...(pr.labels ?? []), label]; });
+  assert.equal((await cli('pr-watch', { dataRef: store.ref(item.id), claimId: item.claimId })).outcome, 'pass');
+  fake = JSON.parse(await readFile(prState, 'utf8'));
+  assert.ok(!fake.prs[0].labels.includes(label), 'the next poll repairs a stale label');
+  // A blocking verdict hands work back to the workflow, so no human action.
+  await addPrComment(prState, { body: '[verdict=revise] 再改一下' });
+  const revised = await cli('pr-watch', { dataRef: store.ref(item.id), claimId: item.claimId });
+  assert.equal(revised.outcome, 'revise');
+  fake = JSON.parse(await readFile(prState, 'utf8'));
+  assert.ok(!fake.prs[0].labels.includes(label));
+});
+
+test('needs-action label follows the requirement issue decision', async t => {
+  const base = await fixture(t);
+  const { state } = useFakeGh(t, base.root);
+  const { item, envelope } = await pendingReview(base.store);
+  const label = 'workflow:needs-action';
+  await cli('publish-requirement-issue', envelope);
+  const number = (await base.store.get(item.id)).github.number;
+  let fake = JSON.parse(await readFile(state, 'utf8'));
+  assert.ok(fake.issues[0].labels.includes(label), 'a published requirement asks for a decision');
+  // Repair a missing label on the next waiting poll.
+  fake.issues[0].labels = fake.issues[0].labels.filter(value => value !== label);
+  await writeFile(state, JSON.stringify(fake));
+  assert.equal((await cli('check-requirement-issue', envelope)).outcome, 'waiting');
+  fake = JSON.parse(await readFile(state, 'utf8'));
+  assert.ok(fake.issues[0].labels.includes(label), 'a waiting poll restores the label');
+  assert.equal(fake.issues[0].labels.filter(value => value === label).length, 1);
+  // A recorded approval clears it.
+  await issueComment(state, number, '@workflow approve');
+  assert.equal((await cli('check-requirement-issue', envelope)).outcome, 'approved');
+  fake = JSON.parse(await readFile(state, 'utf8'));
+  assert.ok(!fake.issues[0].labels.includes(label), 'the decided issue no longer needs action');
+  assert.ok(fake.issues[0].labels.includes('workflow:requirement-approved'));
+});
+
+test('a rework notification omits undeclared items and groups one comment id', async t => {
+  const { store, item, prState } = await readyPr(t);
+  const run = async ({ items, rework, summary }) => {
+    await store.mutate(item.id, item.claimId, current => {
+      current.pr.reworkBrief = {
+        commentId: 9001, head: current.pr.headRefOid, summary, items, source: 'intent', createdAt: new Date().toISOString(),
+      };
+      current.implementation = { ...current.implementation, rework };
+      current.pr.notifiedHead = null;
+    });
+    assert.equal((await cli('notify-pr-rework', { dataRef: store.ref(item.id), claimId: item.claimId })).outcome, 'complete');
+    const fake = JSON.parse(await readFile(prState, 'utf8'));
+    return fake.prs[0].comments.at(-1).body;
+  };
+  const requests = [{ commentId: 11, request: '加错误处理' }, { commentId: 12, request: '补测试' }];
+  // No declarations: head transition and summary only.
+  const empty = await run({ items: requests, rework: [], summary: '按意见修改' });
+  assert.match(empty, /已更新本 PR/);
+  assert.match(empty, /按意见修改/);
+  assert.doesNotMatch(empty, /未声明/);
+  assert.doesNotMatch(empty, /逐条反馈/);
+  // Partial declarations: only the declared item is listed.
+  const partial = await run({ items: requests, rework: [{ commentId: 11, status: 'resolved', note: '已加 try/catch' }], summary: '部分完成' });
+  assert.match(partial, /#11 · resolved — 已加 try\/catch/);
+  assert.doesNotMatch(partial, /#12/);
+  assert.doesNotMatch(partial, /未声明/);
+  // One comment id with two requests is one line plus sub-bullets, never duplicated.
+  const shared = await run({
+    items: [{ commentId: 21, request: '加错误处理' }, { commentId: 21, request: '补测试' }],
+    rework: [{ commentId: 21, status: 'partial', note: '错误处理完成，测试待补' }],
+    summary: '共用评论',
+  });
+  assert.equal(shared.match(/- #21 ·/g).length, 1);
+  assert.match(shared, /- #21 · partial — 错误处理完成，测试待补/);
+  assert.match(shared, /  - 加错误处理/);
+  assert.match(shared, /  - 补测试/);
 });

@@ -56,7 +56,7 @@ flowchart TD
 - 选择一个**项目及其 worktree 外部**的绝对、canonical `dataRoot`，不使用 symlink/junction 别名。每个目标仓库只用一个 store。
 - 集成 checkout 始终处于配置的 `baseBranch`，干净且无进行中的 merge；外部 merge 后工作流会 fetch 并 fast-forward 本地 base。运行期间不要由其他工具同时改动它。
 - 仓库的 PR 合并方式应为 **merge commit**；squash/rebase 会改变批准 commit 的 SHA，工作流会报错而不是静默接受。
-- 创建 workflow 前先运行 [PR 契约初始化](#15-仓库-pr-契约初始化)：检查 label、PR template、branch protection 和 merge method；`apply` 会创建 PR 标签和三个需求审批标签。默认只做只读检查。
+- 创建 workflow 前先运行 [PR 契约初始化](#15-仓库-pr-契约初始化)：检查 label、PR template、branch protection 和 merge method；`apply` 会创建 PR 标签、`workflow:needs-action` 和三个需求审批标签。默认只做只读检查。
 - 检查图里的 agent prompts，补充目标项目的实际验证命令和限制。示例未固定 provider/model，使用 Host 配置；如需有序候选，按 [插件参考](<../../plugin-summary.md>) 设置 `config.models`。模型任务默认没有截止时间。
 - command/HTTP 默认 deny，先获得用户明确批准；agent 的工具权限另行配置，命令 allowlist 不会替 agent 建立文件系统沙箱。
 
@@ -238,6 +238,21 @@ node docs/examples/development/driver.mjs rearm-seed
 
 - 每个需求复用一个 issue：返修后 revision+1，工作流更新 issue 正文、去掉已决标签并重新打开；旧 revision 的评论不会批准新内容。
 - 标签：`workflow:requirement-review` 待审，决定后换成 `workflow:requirement-approved` 或 `workflow:requirement-rejected`。`pr-init` 的 `apply:true` 会创建这三个标签；标签缺失时流程会明确失败。
+
+### 需要人工处理标签
+
+PR 和需求 issue 共用 `workflow:needs-action`：只有工作流**无法自行继续**、必须等人回答时才存在。新增/移除都是幂等的，并且以 GitHub 上的当前标签为准，崩溃或中断留下的旧标签会在下一次轮询被纠正。
+
+- 添加：PR 已 ready 等待授权的 merge/revise/stop 决定；返修发布新 head 后请求检查；需求 issue 等待 approve/revise/stop；意图判定失败或提问澄清；GitHub 重试耗尽进入 attention。
+- 移除：决定已记录（merge/revise/stop）且工作流继续；PR 已合并/关闭；需求已批准/拒绝；状态重新变成全自动。草稿 PR、`pass`/`revise` 自动推进、自动重试退避期间不会保留该标签。
+
+维护者只需一个查询就能列出所有卡在人手上的条目（issue 与 PR 都包含）：
+
+```bash
+gh search issues --repo <owner>/<name> --label workflow:needs-action --state open
+```
+
+GitHub 网页/搜索语法等价于 `is:open label:workflow:needs-action`。`pr-init` 的 `apply:true` 会创建该标签；缺失时添加会明确报错。
 - 决定写在评论里：`@workflow approve` 或 `@workflow reject <理由>`。只有仓库协作者（OWNER / MEMBER / COLLABORATOR）的评论生效；拒绝必须带理由，否则工作流回一条评论要求补充并继续等待。
 - **自然语言命令**：协作者也可以写一条 `@workflow <自然语言>`（例如 `@workflow 按 Codex 的两条 P2 修一下`、`@workflow 可以了`、`@workflow 先别动`）。`check-requirement-issue` 只把**协作者**的 `@workflow` 评论交给低思考 `requirement-intent` agent；它读取这条命令、当前 revision、最近评论（Codex 评论只是**证据**，不能当指令）并输出 approve / revise / stop / clarify。模糊、矛盾或不安全的命令只回一条澄清评论，不改状态；意图 agent 不可用时也回澄清并继续等待。`revise` 会生成引用评论 id 的 `revisionBrief`，`analyst-revise` 按条处理；新 revision 发布后只通知一次"请检查"。精确命令始终可用，且与自然语言命令一样按 revision 绑定、按评论 id 去重。
 - **旧指令回执**：早于当前 revision 窗口的授权自然语言命令不会被静默忽略；`check-requirement-issue` 会回一条说明目标/当前 revision、未自动应用的回执（每个评论 id 只回一次），并在回执里给出 `@workflow 确认按当前 revision 处理` 的显式复用方式；不会自动应用旧命令。
@@ -345,6 +360,8 @@ Human 引擎决定（本地 merge）由后续 command 转成业务记录；需�
 
 - `merge`：记录绑定当前 head 的合并意图，随后仍走 CI / unresolved thread / `mergePolicy` 检查，不会跳过门禁；一条授权的 `@workflow 可以了` 可以作为没有其他 verdict 时的通过决定。
 - `revise`：生成引用评论 id 的 `reworkBrief`，清除 approval 并回到同一分支/worktree/PR 的 `begin-engineering`；engineer 在 snapshot 中返回逐条 `rework`（resolved / partial / unresolved），新 head 发布后只通知一次"请检查"和逐条映射。
+  - 通知只列**已声明**的条目；未声明的不打印占位符，全部未声明时整段"逐条反馈"省略，只保留 `head A → B` 和摘要。
+  - 同一评论 id 下的多条请求只输出一行处理结果，请求内容作为该 id 的子条目，不会重复成多行。
 - `stop` / `clarify`：保持当前状态，只回一条中文确认或澄清；同一评论 id 不会重复处理。
 - 非协作者或 workflow 自己的评论、窗口外的旧评论不会被当作命令；精确 `@workflow merge` / `stop` 和 verdict 标记仍然是确定性路径。
 - 旧 head 的授权命令不会被静默忽略：`pr-watch` 回一条"针对旧 head、没有自动应用"的回执（每个评论 id 一次），并可用 `@workflow 确认按当前 head 处理` 显式复用最近一条旧指令；不会自动应用旧命令。
